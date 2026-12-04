@@ -12,7 +12,7 @@ return {
   { "scottmckendry/cyberdream.nvim", lazy = true },
   { "folke/tokyonight.nvim", lazy = true },
   { "cpea2506/one_monokai.nvim", lazy = true },
-  { "nyoom-engineering/oxocarbon.nvim", lazy = true },
+  { "nyoom-engineering/oxocarbon.nvim", lazy = true, build = false }, -- skip luarocks/fennel build (needs lua5.1)
   { "Mofiqul/vscode.nvim", lazy = true },
   { "xeind/nightingale.nvim", lazy = true },
   {
