@@ -56,13 +56,24 @@ return {
 
       vim.api.nvim_create_autocmd("VimEnter", {
         group = g,
-        nested = true, -- so restored buffers get filetype, treesitter, LSP
         callback = function()
           if not should_restore() then return end
           local dir = last_project()
           if not dir then return end
-          vim.cmd.cd(vim.fn.fnameescape(dir))
-          require("persistence").load()
+          -- Load after startup has finished, not inside VimEnter: from in
+          -- there the first restored buffer got no filetype, so no
+          -- treesitter highlighting and no LSP.
+          vim.schedule(function()
+            vim.cmd.cd(vim.fn.fnameescape(dir))
+            require("persistence").load()
+            -- belt and braces: any visible buffer still without a filetype
+            for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+              local buf = vim.api.nvim_win_get_buf(win)
+              if vim.bo[buf].filetype == "" and vim.bo[buf].buftype == "" and vim.api.nvim_buf_get_name(buf) ~= "" then
+                vim.api.nvim_buf_call(buf, function() vim.cmd("filetype detect") end)
+              end
+            end
+          end)
         end,
       })
 
