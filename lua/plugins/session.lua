@@ -66,24 +66,51 @@ return {
         end,
       })
 
-      vim.api.nvim_create_autocmd("VimLeavePre", {
-        group = g,
-        callback = function()
-          -- Scripted / headless nvims (tools, other programs editing a file)
-          -- must not touch your sessions: no UI attached, no saving at all.
-          if #vim.api.nvim_list_uis() == 0 then
-            if package.loaded["persistence"] then require("persistence").stop() end
-            return
-          end
-          local ok, p = pcall(require, "persistence")
-          if not (ok and p.active()) then return end
-          local dir = project_root(vim.fn.getcwd())
-          if not dir or not has_project_files(dir) then return end
+      -- Save the session (and mark this as the last project) every 30s while
+      -- you're using this nvim, instead of relying on the quit sequence.
+      -- An idle nvim in another pane saves nothing, so it can't steal
+      -- "last project". Override with vim.g.session_autosave_interval (ms).
+      local dirty = false
+      local function save_now()
+        -- Scripted / headless nvims (tools, other programs) never save.
+        if #vim.api.nvim_list_uis() == 0 then return false end
+        local ok, p = pcall(require, "persistence")
+        if not (ok and p.active()) then return false end
+        -- Only when a file from this folder is open: an nvim holding just a
+        -- scratch file from elsewhere must not wipe the real layout.
+        local cwd = vim.fn.getcwd()
+        if not has_project_files(cwd) then return false end
+        pcall(p.save)
+        local dir = project_root(cwd)
+        if dir then
           local f = io.open(state, "w")
           if f then
             f:write(dir)
             f:close()
           end
+        end
+        return true
+      end
+
+      vim.api.nvim_create_autocmd(
+        { "BufEnter", "BufDelete", "WinNew", "WinClosed", "WinResized", "CursorHold", "FocusGained" },
+        { group = g, callback = function() dirty = true end }
+      )
+      local timer = assert(vim.uv.new_timer())
+      local every = vim.g.session_autosave_interval or 30000
+      timer:start(every, every, vim.schedule_wrap(function()
+        -- not mid-command or mid-insert; try again next tick
+        if not dirty or vim.fn.mode() ~= "n" or vim.fn.getcmdwintype() ~= "" then return end
+        if save_now() then dirty = false end
+      end))
+
+      -- Best effort on quit too. If this nvim shouldn't save, stop
+      -- persistence so its own exit hook can't write a bad session either.
+      vim.api.nvim_create_autocmd("VimLeavePre", {
+        group = g,
+        callback = function()
+          timer:stop()
+          if not save_now() and package.loaded["persistence"] then require("persistence").stop() end
         end,
       })
     end,
