@@ -377,13 +377,17 @@ function M.cycle(dir)
   M.jump(S.list[(i - 1 + dir) % n + 1])
 end
 
-function M.rename(wp)
+function M.rename(wp, done)
   vim.ui.input({ prompt = "Waypoint " .. wp.key .. ": ", default = label_of(wp) }, function(s)
-    if s == nil then return end
+    if s == nil then
+      if done then vim.schedule(done) end
+      return
+    end
     s = trim(s)
     wp.name = (s ~= "" and s ~= wp.sym) and s or nil
     if wp._buf and api.nvim_buf_is_valid(wp._buf) then place(wp._buf, wp) end
     M.save()
+    if done then vim.schedule(done) end
   end)
 end
 
@@ -397,12 +401,26 @@ function M.clear()
 end
 
 ---------------------------------------------------------------------------
--- dock
+-- dock: a floating panel like
+--
+--   ◆ Waypoints                        myapp ·  main · 4
+--  ──────────────────────────────────────────────────────
+--    a   M.validate_token()
+--        lua/auth/session.lua:42
+--    s   router.post()                          re-anchored
+--        lua/api/routes.lua:118
+--  ──────────────────────────────────────────────────────
+--   a–l jump  ⏎ open  x drop  r rename  J/K move  q close
 ---------------------------------------------------------------------------
 
-local dock = { win = nil, buf = nil }
+local dock = { win = nil, buf = nil, sel = 1, guicursor = nil }
+local HEAD = 2 -- header + separator lines above the first row
 
 local function close_dock()
+  if dock.guicursor then
+    vim.o.guicursor = dock.guicursor
+    dock.guicursor = nil
+  end
   if dock.win and api.nvim_win_is_valid(dock.win) then api.nvim_win_close(dock.win, true) end
   dock.win = nil
 end
@@ -412,62 +430,98 @@ local function relpath(file)
   return r or vim.fn.fnamemodify(file, ":~:.")
 end
 
-local function render_dock(cursor_idx)
-  local buf = dock.buf
-  local rows, hls = {}, {}
-  local wsym, wpath = 0, 0
-  local items = {}
-  for _, wp in ipairs(S.list) do
+local HINTS = { { "a–l", "jump" }, { "⏎", "open" }, { "x", "drop" }, { "r", "rename" }, { "J/K", "move" }, { "q", "close" } }
+
+local function render_dock()
+  local buf, n = dock.buf, #S.list
+  dock.sel = math.max(1, math.min(dock.sel, math.max(n, 1)))
+
+  -- measure
+  local items, wsym, wpath = {}, 0, 0
+  for i, wp in ipairs(S.list) do
     local it = { wp = wp, sym = label_of(wp), path = relpath(wp.file) .. ":" .. wp.line }
-    it.tag = wp.stale and "stale" or (wp.moved and "re-anchored") or ""
-    wsym = math.max(wsym, api.nvim_strwidth(it.sym))
+    it.tag = wp.stale and "stale" or (wp.moved and "re-anchored") or nil
+    wsym = math.max(wsym, api.nvim_strwidth(it.sym) + (it.tag and api.nvim_strwidth(it.tag) + 4 or 0))
     wpath = math.max(wpath, api.nvim_strwidth(it.path))
-    items[#items + 1] = it
+    items[i] = it
   end
-  wsym = math.min(wsym, 40)
+  local hint_w = 1
+  for _, h in ipairs(HINTS) do
+    hint_w = hint_w + api.nvim_strwidth(h[1]) + api.nvim_strwidth(h[2]) + 3
+  end
+  local meta = vim.fs.basename(S.root) .. " ·  " .. S.branch .. " · " .. n .. " "
+  local title = " ◆ Waypoints"
+  local W = math.max(hint_w, 9 + wsym, 9 + wpath, api.nvim_strwidth(title .. meta) + 4, 54)
+  W = math.min(W, vim.o.columns - 4)
+
+  local lines, marks = {}, {}
+  local function add(text) lines[#lines + 1] = text return #lines - 1 end
+  local function hl(row, s, e, group) marks[#marks + 1] = { row, s, e, group } end
+  local function pad_to(s, w) return s .. (" "):rep(math.max(0, w - api.nvim_strwidth(s))) end
+  local sep = ("─"):rep(W)
+
+  -- header
+  local r = add(pad_to(title, W - api.nvim_strwidth(meta)) .. meta)
+  hl(r, 0, #title, "WaypointTitle")
+  hl(r, #lines[r + 1] - #meta, #lines[r + 1], "WaypointPath")
+  hl(add(sep), 0, #sep, "WaypointRule")
+
+  -- rows
+  if n == 0 then
+    hl(add("   No waypoints yet."), 0, -1, "WaypointPath")
+    hl(add("   Press m<Space> on any line to drop one."), 0, -1, "WaypointPath")
+  end
   for i, it in ipairs(items) do
+    local on = i == dock.sel
     local sym = it.sym
-    if api.nvim_strwidth(sym) > wsym then sym = vim.fn.strcharpart(sym, 0, wsym - 1) .. "…" end
-    local pad = (" "):rep(wsym - api.nvim_strwidth(sym))
-    local line = "  " .. it.wp.key .. "   " .. sym .. pad .. "   " .. it.path
-    local path_col = #line - #it.path
-    if it.tag ~= "" then line = line .. "  " .. it.tag end
-    rows[i] = line .. " "
-    hls[#hls + 1] = { i - 1, 1, 4, "WaypointKey" }
-    hls[#hls + 1] = { i - 1, path_col, path_col + #it.path, "WaypointPath" }
-    if it.tag ~= "" then hls[#hls + 1] = { i - 1, #line - #it.tag, #line, "WaypointTag" } end
+    local maxsym = W - 9 - (it.tag and api.nvim_strwidth(it.tag) + 3 or 0)
+    if api.nvim_strwidth(sym) > maxsym then sym = vim.fn.strcharpart(sym, 0, maxsym - 1) .. "…" end
+    local left = "  " .. " " .. it.wp.key .. " " .. "  " .. sym
+    local line = it.tag and (pad_to(left, W - api.nvim_strwidth(it.tag) - 2) .. it.tag .. "  ") or pad_to(left, W)
+    local a = add(line)
+    hl(a, 2, 5, on and "WaypointKey" or "WaypointKeyDim")
+    hl(a, 7, 7 + #sym, on and "WaypointSymSel" or "WaypointSym")
+    if it.tag then hl(a, #line - #it.tag - 2, #line - 2, "WaypointTag") end
+    local b = add(pad_to("       " .. it.path, W))
+    hl(b, 7, 7 + #it.path, "WaypointPath")
+    if on then
+      marks[#marks + 1] = { a, 0, 0, nil, "WaypointSel" }
+      marks[#marks + 1] = { b, 0, 0, nil, "WaypointSel" }
+    end
   end
-  if #rows == 0 then rows = { "  No waypoints yet. Press m<Space> on a line to drop one.  " } end
+
+  -- footer
+  hl(add(sep), 0, #sep, "WaypointRule")
+  local f, col = { " " }, 1
+  local fr = #lines
+  for _, h in ipairs(HINTS) do
+    f[#f + 1] = h[1] .. " " .. h[2] .. "  "
+    hl(fr, col, col + #h[1], "WaypointHint")
+    hl(fr, col + #h[1] + 1, col + #h[1] + 1 + #h[2], "WaypointPath")
+    col = col + #f[#f]
+  end
+  add(table.concat(f))
 
   vim.bo[buf].modifiable = true
-  api.nvim_buf_set_lines(buf, 0, -1, false, rows)
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
   api.nvim_buf_clear_namespace(buf, dock_ns, 0, -1)
-  for _, h in ipairs(hls) do
-    api.nvim_buf_set_extmark(buf, dock_ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
+  for _, m in ipairs(marks) do
+    if m[5] then
+      api.nvim_buf_set_extmark(buf, dock_ns, m[1], 0, { line_hl_group = m[5], priority = 10 })
+    else
+      local e = m[3] == -1 and #lines[m[1] + 1] or m[3]
+      api.nvim_buf_set_extmark(buf, dock_ns, m[1], m[2], { end_col = e, hl_group = m[4], priority = 20 })
+    end
   end
-  if #items == 0 then api.nvim_buf_set_extmark(buf, dock_ns, 0, 0, { end_col = #rows[1], hl_group = "Comment" }) end
 
-  local width = 0
-  for _, r in ipairs(rows) do
-    width = math.max(width, api.nvim_strwidth(r))
-  end
-  local footer = " ⏎/letter jump · x drop · r rename · J/K move · q close "
-  width = math.max(width, api.nvim_strwidth(footer) + 2, 44)
-  width = math.min(width, vim.o.columns - 4)
-  local height = math.min(#rows, vim.o.lines - 6)
-  local title = " ◆ Waypoints · " .. vim.fs.basename(S.root) .. "  " .. S.branch .. " "
   local cfg = {
     relative = "editor",
-    width = width,
-    height = height,
+    width = W,
+    height = math.min(#lines, vim.o.lines - 5),
     row = 1,
-    col = vim.o.columns - width - 3,
+    col = vim.o.columns - W - 3,
     border = "rounded",
-    title = { { title, "WaypointTitle" } },
-    title_pos = "left",
-    footer = { { footer, "WaypointPath" } },
-    footer_pos = "right",
     style = "minimal",
   }
   if dock.win and api.nvim_win_is_valid(dock.win) then
@@ -475,10 +529,15 @@ local function render_dock(cursor_idx)
   else
     cfg.noautocmd = true
     dock.win = api.nvim_open_win(buf, true, cfg)
-    vim.wo[dock.win].cursorline = true
-    vim.wo[dock.win].winhighlight = "NormalFloat:WaypointNormal,FloatBorder:WaypointBorder,CursorLine:WaypointCursor"
+    vim.wo[dock.win].winhighlight = "NormalFloat:WaypointNormal,FloatBorder:WaypointBorder"
+    vim.wo[dock.win].wrap = false
+    dock.guicursor = vim.o.guicursor
+    vim.o.guicursor = "a:WaypointHiddenCursor"
   end
-  if #items > 0 then api.nvim_win_set_cursor(dock.win, { math.max(1, math.min(cursor_idx or 1, #items)), 0 }) end
+  -- keep the selected row in view; the cursor itself is hidden
+  local row = n > 0 and (HEAD + (dock.sel - 1) * 2 + 1) or 1
+  api.nvim_win_set_cursor(dock.win, { row + (n > 0 and 1 or 0), 0 })
+  api.nvim_win_set_cursor(dock.win, { row, 0 })
 end
 
 function M.dock()
@@ -486,12 +545,13 @@ function M.dock()
   if dock.win and api.nvim_win_is_valid(dock.win) then return close_dock() end
   sync()
 
-  -- start the cursor on the waypoint nearest to where we are
+  -- start on the waypoint nearest to where we are
   local file, row = buf_file(0), api.nvim_win_get_cursor(0)[1]
-  local start, best = S.last, math.huge
+  local best = math.huge
+  dock.sel = S.last or 1
   for i, wp in ipairs(S.list) do
     if wp.file == file and math.abs(wp.line - row) < best then
-      start, best = i, math.abs(wp.line - row)
+      dock.sel, best = i, math.abs(wp.line - row)
     end
   end
 
@@ -500,13 +560,15 @@ function M.dock()
     vim.bo[dock.buf].bufhidden = "hide"
     vim.bo[dock.buf].filetype = "waypoints"
     local b = dock.buf
-    local function cur()
-      return S.list[api.nvim_win_get_cursor(0)[1]]
-    end
     local function map(lhs, fn) vim.keymap.set("n", lhs, fn, { buffer = b, nowait = true, silent = true }) end
     local function go(wp)
       close_dock()
       M.jump(wp)
+    end
+    local function step(d)
+      if #S.list == 0 then return end
+      dock.sel = (dock.sel - 1 + d) % #S.list + 1
+      render_dock()
     end
     for _, k in ipairs(LABELS) do
       map(k, function()
@@ -515,44 +577,47 @@ function M.dock()
         end
       end)
     end
-    map("<CR>", function() go(cur()) end)
+    for _, k in ipairs({ "j", "<Down>", "<C-n>", "<Tab>" }) do
+      map(k, function() step(1) end)
+    end
+    for _, k in ipairs({ "k", "<Up>", "<C-p>", "<S-Tab>" }) do
+      map(k, function() step(-1) end)
+    end
+    map("<CR>", function() go(S.list[dock.sel]) end)
     for _, k in ipairs({ "q", "<Esc>", "'" }) do
       map(k, close_dock)
     end
     map("x", function()
-      local i = api.nvim_win_get_cursor(0)[1]
-      local wp = S.list[i]
+      local wp = S.list[dock.sel]
       if not wp then return end
       unplace(wp)
-      table.remove(S.list, i)
+      table.remove(S.list, dock.sel)
       M.save()
-      render_dock(i)
+      render_dock()
     end)
     map("r", function()
-      local wp, i = cur(), api.nvim_win_get_cursor(0)[1]
+      local wp, sel = S.list[dock.sel], dock.sel
       if not wp then return end
       close_dock()
-      M.rename(wp)
-      vim.schedule(function()
-        if not dock.win then
-          M.dock()
-          pcall(api.nvim_win_set_cursor, dock.win, { i, 0 })
-        end
+      M.rename(wp, function()
+        M.dock()
+        dock.sel = sel
+        render_dock()
       end)
     end)
     local function move(d)
-      local i = api.nvim_win_get_cursor(0)[1]
-      local j = i + d
+      local i, j = dock.sel, dock.sel + d
       if not S.list[i] or not S.list[j] then return end
       S.list[i], S.list[j] = S.list[j], S.list[i]
+      dock.sel = j
       M.save()
-      render_dock(j)
+      render_dock()
     end
     map("J", function() move(1) end)
     map("K", function() move(-1) end)
-    api.nvim_create_autocmd("WinLeave", { buffer = b, callback = close_dock })
+    api.nvim_create_autocmd({ "WinLeave", "BufLeave" }, { buffer = b, callback = close_dock })
   end
-  render_dock(start)
+  render_dock()
 end
 
 ---------------------------------------------------------------------------
@@ -611,7 +676,6 @@ local function highlights()
   end
   local accent = get("Special", "fg") or get("Function", "fg")
   local bg = get("Normal", "bg")
-  local float = get("NormalFloat", "bg") or bg
   local set = function(n, v)
     v.default = true
     api.nvim_set_hl(0, n, v)
@@ -621,10 +685,18 @@ local function highlights()
   set("WaypointKey", { fg = bg or 0, bg = accent, bold = true })
   set("WaypointPath", { link = "Comment" })
   set("WaypointTag", { link = "DiagnosticWarn" })
-  set("WaypointTitle", { fg = accent, bg = float, bold = true })
+  local sel = get("CursorLine", "bg") or get("Visual", "bg")
+  local fg = get("Normal", "fg")
+  set("WaypointKeyDim", { fg = accent, bg = sel, bold = true })
+  set("WaypointSym", { fg = fg })
+  set("WaypointSymSel", { fg = fg, bold = true })
+  set("WaypointSel", { bg = sel })
+  set("WaypointHint", { fg = get("DiagnosticInfo", "fg") or accent, bold = true })
+  set("WaypointRule", { link = "FloatBorder" })
+  set("WaypointTitle", { fg = fg, bold = true })
   set("WaypointNormal", { link = "NormalFloat" })
   set("WaypointBorder", { link = "FloatBorder" })
-  set("WaypointCursor", { link = "Visual" })
+  api.nvim_set_hl(0, "WaypointHiddenCursor", { reverse = true, blend = 100 })
 end
 
 function M.setup(opts)
