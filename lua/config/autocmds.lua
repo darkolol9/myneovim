@@ -96,3 +96,18 @@ vim.api.nvim_create_autocmd({ "FocusGained", "CursorHold", "CursorHoldI" }, {
 for _, b in ipairs(vim.api.nvim_list_bufs()) do
   if vim.api.nvim_buf_is_loaded(b) then watch(b) end
 end
+
+-- Mark lines changed by external reloads (see lua/utils/reload_diff.lua).
+require("utils.reload_diff").setup()
+
+-- Remember when the last write happened, for the autosave statusline
+-- indicator in lua/plugins/lualine.lua.
+vim.api.nvim_create_autocmd("BufWritePost", {
+  group = "autosave_debounced",
+  callback = function()
+    vim.g.autosave_last_write = vim.uv.now()
+    -- repaint now, and again once the "saved" flash has expired
+    pcall(function() require("lualine").refresh() end)
+    vim.defer_fn(function() pcall(function() require("lualine").refresh() end) end, 2100)
+  end,
+})
