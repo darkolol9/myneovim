@@ -5,9 +5,10 @@
 --   nvim . / file   -> unchanged
 --   echo x | nvim - -> unchanged
 --
--- "Last project" is the folder of the last nvim that quit with a real file
--- open inside a git repo (so a quick `nvim /etc/hosts` or a git commit
--- message doesn't replace it). Saved in stdpath("state")/last_project.
+-- "Last project" is the folder of the last nvim *with a screen* that quit
+-- with a file from that git repo open. A quick `nvim /etc/hosts`, a commit
+-- message, or a headless nvim run by some tool never replaces it (headless
+-- runs don't save sessions at all). Saved in stdpath("state")/last_project.
 local state = vim.fn.stdpath("state") .. "/last_project"
 
 local function project_root(dir)
@@ -16,9 +17,14 @@ local function project_root(dir)
   return git and dir or nil
 end
 
-local function has_file_buffers()
+-- true when a real file inside `dir` is open (not a scratch file elsewhere,
+-- not a commit message)
+local function has_project_files(dir)
+  local prefix = vim.fs.normalize(dir) .. "/"
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.bo[b].buflisted and vim.bo[b].buftype == "" and vim.api.nvim_buf_get_name(b) ~= ""
+    local name = vim.fs.normalize(vim.api.nvim_buf_get_name(b))
+    if vim.bo[b].buflisted and vim.bo[b].buftype == "" and name:sub(1, #prefix) == prefix
+      and not name:find("/.git/", 1, true)
       and not vim.tbl_contains({ "gitcommit", "gitrebase", "jj" }, vim.bo[b].filetype) then
       return true
     end
@@ -63,10 +69,16 @@ return {
       vim.api.nvim_create_autocmd("VimLeavePre", {
         group = g,
         callback = function()
+          -- Scripted / headless nvims (tools, other programs editing a file)
+          -- must not touch your sessions: no UI attached, no saving at all.
+          if #vim.api.nvim_list_uis() == 0 then
+            if package.loaded["persistence"] then require("persistence").stop() end
+            return
+          end
           local ok, p = pcall(require, "persistence")
-          if not (ok and p.active()) or not has_file_buffers() then return end
+          if not (ok and p.active()) then return end
           local dir = project_root(vim.fn.getcwd())
-          if not dir then return end
+          if not dir or not has_project_files(dir) then return end
           local f = io.open(state, "w")
           if f then
             f:write(dir)
