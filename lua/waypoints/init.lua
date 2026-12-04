@@ -508,7 +508,11 @@ local function render_dock()
   api.nvim_buf_clear_namespace(buf, dock_ns, 0, -1)
   for _, m in ipairs(marks) do
     if m[5] then
-      api.nvim_buf_set_extmark(buf, dock_ns, m[1], 0, { line_hl_group = m[5], priority = 10 })
+      -- range highlight, not line_hl_group: a line highlight's bg overrides
+      -- the bg of higher-priority hl_group extmarks (e.g. WaypointKey)
+      api.nvim_buf_set_extmark(buf, dock_ns, m[1], 0, {
+        end_row = m[1] + 1, end_col = 0, hl_group = m[5], hl_eol = true, priority = 10,
+      })
     else
       local e = m[3] == -1 and #lines[m[1] + 1] or m[3]
       api.nvim_buf_set_extmark(buf, dock_ns, m[1], m[2], { end_col = e, hl_group = m[4], priority = 20 })
